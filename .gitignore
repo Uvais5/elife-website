@@ -38,4 +38,16 @@ yarn-error.log*
 
 # typescript
 *.tsbuildinfo
+
+# Python RAG microservice
+elife-rag/.venv/
+elife-rag/**/__pycache__/
+elife-rag/data/embeddings.npy
+elife-rag/data/embeddings_meta.json
+
 next-env.d.ts
+
+# Unused raw media / screen recording
+/data/
+Screen Recording *.mp4
+!elife-rag/.env.example

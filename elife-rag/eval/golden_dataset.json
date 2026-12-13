@@ -1,0 +1,97 @@
+[
+  {
+    "id": "wl-1",
+    "query": "I want medical weight loss options like Mounjaro or GLP-1",
+    "expected_category": "weight-loss",
+    "expected_keywords": ["mounjaro", "rybelsus", "weight"]
+  },
+  {
+    "id": "wl-2",
+    "query": "Are there oral pills for losing weight instead of injections?",
+    "expected_category": "weight-loss",
+    "expected_keywords": ["rybelsus", "forxiga", "kampo"]
+  },
+  {
+    "id": "skin-1",
+    "query": "What prescription options do you have for acne scars and dark spots?",
+    "expected_category": "medical-skincare",
+    "expected_keywords": ["tretinoin", "isotretinoin", "spot", "acne"]
+  },
+  {
+    "id": "skin-2",
+    "query": "I want non-prescription brightening skincare for melasma and hyperpigmentation",
+    "expected_category": "medical-skincare",
+    "expected_keywords": ["hyperpigmentation", "brightening", "obagi", "zo", "lekarka"]
+  },
+  {
+    "id": "aga-1",
+    "query": "I am a man losing hair at my crown and receding hairline",
+    "expected_category": "mens-hair-loss",
+    "expected_keywords": ["finasteride", "dutasteride", "minoxidil"]
+  },
+  {
+    "id": "faga-1",
+    "query": "Female diffuse hair thinning after pregnancy, what does eLife offer?",
+    "expected_category": "womens-hair-loss",
+    "expected_keywords": ["pantogar", "minoxidil", "hair"]
+  },
+  {
+    "id": "ed-1",
+    "query": "Confidential ED medication options like tadalafil or sildenafil",
+    "expected_category": "ed-treatment",
+    "expected_keywords": ["sildenafil", "tadalafil", "cialis"]
+  },
+  {
+    "id": "hrt-1",
+    "query": "Menopause hot flashes and night sweats hormone therapy",
+    "expected_category": "hormone-replacement-therapy",
+    "expected_keywords": ["hormone", "menopause", "estrogen", "estriel"]
+  },
+  {
+    "id": "aa-1",
+    "query": "Looking for NMN or placenta anti-aging supplements and longevity wellness",
+    "expected_category": "anti-aging",
+    "expected_keywords": ["nmn", "placenta", "anti-aging"]
+  },
+  {
+    "id": "bc-1",
+    "query": "Online birth control pills or emergency contraception in Japan",
+    "expected_category": "birth-control",
+    "expected_keywords": ["birth control", "ella", "pill"]
+  },
+  {
+    "id": "flu-1",
+    "query": "Exposed to influenza within the last 48 hours, can I get Tamiflu or Xofluza?",
+    "expected_category": "flu-prevention",
+    "expected_keywords": ["tamiflu", "xofluza", "oseltamivir"]
+  },
+  {
+    "id": "hf-1",
+    "query": "Seasonal cedar pollen allergies sneezing and itchy eyes kafunsho",
+    "expected_category": "hay-fever",
+    "expected_keywords": ["bilanoa", "xyzal", "hay fever"]
+  },
+  {
+    "id": "slp-1",
+    "query": "Trouble falling asleep and insomnia treatment Dayvigo",
+    "expected_category": "sleep",
+    "expected_keywords": ["dayvigo", "sleep", "vorzzz"]
+  },
+  {
+    "id": "policy-1",
+    "query": "How much is the doctor consultation fee and how fast is Yamato shipping?",
+    "expected_category": null,
+    "expected_doc_types": ["company_policy", "faq", "clinical_guide"],
+    "expected_keywords": ["consultation fee", "yamato"]
+  },
+  {
+    "id": "followup-1",
+    "query": "What is the price of that option?",
+    "history": [
+      { "role": "user", "content": "Tell me about Mounjaro for weight loss" },
+      { "role": "assistant", "content": "Mounjaro is evaluated during online consultations under Weight Loss." }
+    ],
+    "expected_category": "weight-loss",
+    "expected_keywords": ["mounjaro", "¥"]
+  }
+]
