@@ -5,18 +5,18 @@ USER user
 ENV HOME=/home/user \
     PATH=/home/user/.local/bin:$PATH \
     PORT=7860 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    PIP_DEFAULT_TIMEOUT=120 \
+    PIP_RETRIES=6
 
 WORKDIR $HOME/app
 
-COPY --chown=user requirements.txt $HOME/app/requirements.txt
-RUN pip install --no-cache-dir --upgrade -r requirements.txt
-
-# Pre-cache embedding model & compile precomputed disk embeddings for instant HF Space startup
-RUN python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('BAAI/bge-small-en-v1.5')" || true
+# Ultra-fast lightweight API dependencies (~40MB vs ~2GB+ with torch/gradio)
+# Note: For full local dense BGE + Gradio UI, copy requirements.txt instead.
+COPY --chown=user requirements-docker.txt $HOME/app/requirements-docker.txt
+RUN pip install --no-cache-dir --default-timeout=120 --retries 6 -r requirements-docker.txt
 
 COPY --chown=user . $HOME/app
-RUN python -c "from rag_engine import ElifeRagEngine; ElifeRagEngine()" || true
 
 EXPOSE 7860
 

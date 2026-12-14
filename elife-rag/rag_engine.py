@@ -534,14 +534,17 @@ class ElifeRagEngine:
 
     def retrieve(self, query: str, top_k: int = 8) -> dict[str, Any]:
         bm25 = self._bm25_scores(query)
-        combined = bm25 * 0.40
+        has_dense = self.dense_embeddings is not None and self.embed_model is not None
+        bm25_w = 0.40 if has_dense else 0.58
+        tfidf_w = 0.25 if has_dense else 0.42
+        combined = bm25 * bm25_w
 
         if self.tfidf_matrix is not None and self.vectorizer is not None:
             q_vec = self.vectorizer.transform([query])
             tfidf_scores = cosine_similarity(q_vec, self.tfidf_matrix).flatten()
-            combined += tfidf_scores * 0.25
+            combined += tfidf_scores * tfidf_w
 
-        if self.dense_embeddings is not None and self.embed_model is not None:
+        if has_dense and self.embed_model is not None:
             q_emb = self.embed_model.encode(
                 [query], normalize_embeddings=True, show_progress_bar=False
             )

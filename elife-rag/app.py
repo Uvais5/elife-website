@@ -3,7 +3,13 @@ import os
 from pathlib import Path
 from typing import Literal, Optional
 
-import gradio as gr
+try:
+    import gradio as gr
+    HAS_GRADIO = True
+except Exception:
+    gr = None
+    HAS_GRADIO = False
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -160,21 +166,31 @@ def gradio_respond(message, history: list):
     return "\n".join(lines)
 
 
-demo = gr.ChatInterface(
-    fn=gradio_respond,
-    multimodal=True,
-    title="eLife Clinic AI Care, VLM & Product Recommendation RAG",
-    description=(
-        "Describe your health/skin concern or upload an image for visual triage (non-diagnostic). "
-        "Powered by Hybrid BGE+BM25+TF-IDF Retrieval, Groq LLM/VLM, and eLife Clinic Japan catalog grounding."
-    ),
-    examples=[
-        {"text": "I am losing hair at my crown, what treatments do you recommend?"},
-        {"text": "What options do you have for acne scars, dark spots and melasma?"},
-        {"text": "I want medical weight loss options like GLP-1"},
-        {"text": "Looking for non-prescription vitamin or placenta anti-aging supplements"},
-        {"text": "I have seasonal cedar pollen allergies / hay fever"},
-    ],
-)
-
-app = gr.mount_gradio_app(app, demo, path="/")
+if HAS_GRADIO and gr is not None:
+    demo = gr.ChatInterface(
+        fn=gradio_respond,
+        multimodal=True,
+        title="eLife Clinic AI Care, VLM & Product Recommendation RAG",
+        description=(
+            "Describe your health/skin concern or upload an image for visual triage (non-diagnostic). "
+            "Powered by Hybrid BGE+BM25+TF-IDF Retrieval, Groq LLM/VLM, and eLife Clinic Japan catalog grounding."
+        ),
+        examples=[
+            {"text": "I am losing hair at my crown, what treatments do you recommend?"},
+            {"text": "What options do you have for acne scars, dark spots and melasma?"},
+            {"text": "I want medical weight loss options like GLP-1"},
+            {"text": "Looking for non-prescription vitamin or placenta anti-aging supplements"},
+            {"text": "I have seasonal cedar pollen allergies / hay fever"},
+        ],
+    )
+    app = gr.mount_gradio_app(app, demo, path="/")
+else:
+    @app.get("/")
+    def root():
+        return {
+            "service": "eLife Clinic RAG & VLM API",
+            "status": "ok",
+            "docs": "/docs",
+            "health": "/health",
+            "recommend": "POST /api/recommend",
+        }
