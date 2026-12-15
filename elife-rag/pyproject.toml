@@ -2,12 +2,12 @@
 name = "elife-rag"
 version = "2.0.0"
 description = "eLife Clinic Hybrid RAG, Groq LLM/VLM & Cloudflare BGE-M3 API"
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.13"
 dependencies = [
     "fastapi[standard]>=0.115.0",
     "uvicorn[standard]>=0.29.0",
     "pydantic>=2.9.0",
-    "numpy>=1.26.0,<2.0.0",
+    "numpy>=1.26.0",
     "scikit-learn>=1.5.0",
     "groq>=0.13.0",
     "requests>=2.31.0",
