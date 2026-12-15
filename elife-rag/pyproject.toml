@@ -16,5 +16,8 @@ dependencies = [
     "pillow>=10.4.0",
 ]
 
+[tool.setuptools]
+py-modules = ["app", "rag_engine"]
+
 [tool.fastapi]
 entrypoint = "app:app"
