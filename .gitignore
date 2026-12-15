@@ -44,6 +44,8 @@ elife-rag/.venv/
 elife-rag/**/__pycache__/
 elife-rag/data/embeddings.npy
 elife-rag/data/embeddings_meta.json
+.fastapicloud/
+elife-rag/.fastapicloud/
 
 next-env.d.ts
 

@@ -1,0 +1,8 @@
+.venv/
+.env
+__pycache__/
+**/__pycache__/
+*.pyc
+data/embeddings.npy
+data/embeddings_meta.json
+.fastapicloud/
