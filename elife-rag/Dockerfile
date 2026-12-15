@@ -11,10 +11,9 @@ ENV HOME=/home/user \
 
 WORKDIR $HOME/app
 
-# Ultra-fast lightweight API dependencies (~40MB vs ~2GB+ with torch/gradio)
-# Note: For full local dense BGE + Gradio UI, copy requirements.txt instead.
-COPY --chown=user requirements-docker.txt $HOME/app/requirements-docker.txt
-RUN pip install --no-cache-dir --default-timeout=120 --retries 6 -r requirements-docker.txt
+# Ultra-slim cloud image (<150MB RAM, zero PyTorch): runs cleanly on 512MB Render/Koyeb/Railway
+COPY --chown=user requirements.txt $HOME/app/requirements.txt
+RUN pip install --no-cache-dir --default-timeout=120 --retries 6 -r requirements.txt
 
 COPY --chown=user . $HOME/app
 

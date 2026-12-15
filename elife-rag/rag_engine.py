@@ -44,6 +44,12 @@ except Exception:
     HAS_ST = False
 
 try:
+    import requests
+    HAS_REQUESTS = True
+except Exception:
+    HAS_REQUESTS = False
+
+try:
     from groq import Groq
     HAS_GROQ = True
 except Exception:
@@ -59,6 +65,8 @@ except Exception:
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 KB_PATH = DATA_DIR / "knowledge_base.json"
+CF_NPY_PATH = DATA_DIR / "cf_embeddings.npy"
+CF_META_PATH = DATA_DIR / "cf_embeddings_meta.json"
 EMBED_NPY_PATH = DATA_DIR / "embeddings.npy"
 EMBED_META_PATH = DATA_DIR / "embeddings_meta.json"
 
@@ -247,25 +255,46 @@ class ElifeRagEngine:
             )
             self.tfidf_matrix = self.vectorizer.fit_transform(self.corpus_texts)
 
-        # Load or precompute dense embeddings (disk-cached to embeddings.npy)
+        # Dense Embeddings Priority:
+        # 1) Remote Cloudflare Workers AI (cf_embeddings.npy, zero PyTorch, <150MB RAM)
+        # 2) Optional local SentenceTransformer (only if ELIFE_LOCAL_EMBED=1)
         self.embed_model = None
         self.dense_embeddings = None
+        self.dense_backend = "none"
+        self.cf_account_id = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
+        self.cf_api_token = (
+            os.getenv("CLOUDFLARE_API_TOKEN")
+            or os.getenv("Worker_api_token")
+            or ""
+        ).strip()
+        self.cf_model_name = os.getenv("ELIFE_CF_EMBED_MODEL", "@cf/baai/bge-m3").strip()
         self.embed_model_name = os.getenv("ELIFE_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
         self.embeddings_from_disk_cache = False
 
-        if HAS_ST and os.getenv("ELIFE_DISABLE_DENSE", "0") != "1":
-            try:
-                self.embed_model = SentenceTransformer(self.embed_model_name)
-                self.dense_embeddings = self._load_or_build_embeddings()
-            except Exception:
-                self.embed_model = None
-                self.dense_embeddings = None
+        if os.getenv("ELIFE_DISABLE_DENSE", "0") != "1":
+            cf_loaded = self._load_cf_embeddings()
+            if cf_loaded is not None and self.cf_account_id and self.cf_api_token and HAS_REQUESTS:
+                self.dense_embeddings = cf_loaded
+                self.dense_backend = "cloudflare"
+                self.embeddings_from_disk_cache = True
+            elif HAS_ST and os.getenv("ELIFE_LOCAL_EMBED", "0") == "1":
+                try:
+                    self.embed_model = SentenceTransformer(self.embed_model_name)
+                    self.dense_embeddings = self._load_or_build_embeddings()
+                    if self.dense_embeddings is not None:
+                        self.dense_backend = "local"
+                except Exception:
+                    self.embed_model = None
+                    self.dense_embeddings = None
 
-        self.retrieval_mode = (
-            f"hybrid-dense({self.embed_model_name})+tfidf+bm25"
-            if self.dense_embeddings is not None
-            else ("hybrid-tfidf+bm25" if self.tfidf_matrix is not None else "bm25-graph")
-        )
+        if self.dense_backend == "cloudflare":
+            self.retrieval_mode = f"hybrid-cf({self.cf_model_name})+tfidf+bm25"
+        elif self.dense_backend == "local":
+            self.retrieval_mode = f"hybrid-dense({self.embed_model_name})+tfidf+bm25"
+        elif self.tfidf_matrix is not None:
+            self.retrieval_mode = "hybrid-tfidf+bm25"
+        else:
+            self.retrieval_mode = "bm25-graph"
 
         # Configure single-turn query TTL cache
         cache_ttl = int(os.getenv("ELIFE_CACHE_TTL_SECONDS", "21600"))
@@ -276,6 +305,52 @@ class ElifeRagEngine:
             self.query_cache: Any = TTLCache(maxsize=cache_max, ttl=cache_ttl)
         else:
             self.query_cache = {}
+
+    def _load_cf_embeddings(self) -> Optional[np.ndarray]:
+        if not CF_NPY_PATH.exists() or not CF_META_PATH.exists() or not self.corpus_texts:
+            return None
+        try:
+            meta = json.loads(CF_META_PATH.read_text(encoding="utf-8"))
+            if (
+                meta.get("model") == self.cf_model_name
+                and meta.get("count") == len(self.corpus_texts)
+            ):
+                arr = np.load(CF_NPY_PATH)
+                if arr.shape[0] == len(self.corpus_texts):
+                    return arr
+        except Exception:
+            return None
+        return None
+
+    def _encode_cf_query(self, query: str) -> Optional[np.ndarray]:
+        if not (self.cf_account_id and self.cf_api_token and HAS_REQUESTS):
+            return None
+        url = f"https://api.cloudflare.com/client/v4/accounts/{self.cf_account_id}/ai/run/{self.cf_model_name}"
+        try:
+            resp = requests.post(
+                url,
+                headers={
+                    "Authorization": f"Bearer {self.cf_api_token}",
+                    "Content-Type": "application/json",
+                },
+                json={"text": [query]},
+                timeout=3.5,
+            )
+            if not resp.ok:
+                print(
+                    f"[WARN] Cloudflare embedding HTTP {resp.status_code}; falling back to sparse BM25+TFIDF",
+                    flush=True,
+                )
+                return None
+            vecs = (resp.json().get("result") or {}).get("data")
+            if not vecs or not vecs[0]:
+                return None
+            q_arr = np.asarray(vecs[0], dtype=np.float32)
+            norm = float(np.linalg.norm(q_arr))
+            return q_arr / norm if norm > 0 else q_arr
+        except Exception as exc:
+            print(f"[WARN] Cloudflare embedding request error: {exc}", flush=True)
+            return None
 
     def _load_or_build_embeddings(self) -> Optional[np.ndarray]:
         if self.embed_model is None or not self.corpus_texts:
@@ -534,7 +609,16 @@ class ElifeRagEngine:
 
     def retrieve(self, query: str, top_k: int = 8) -> dict[str, Any]:
         bm25 = self._bm25_scores(query)
-        has_dense = self.dense_embeddings is not None and self.embed_model is not None
+        q_dense: Optional[np.ndarray] = None
+        if self.dense_embeddings is not None:
+            if self.dense_backend == "cloudflare":
+                q_dense = self._encode_cf_query(query)
+            elif self.dense_backend == "local" and self.embed_model is not None:
+                q_dense = self.embed_model.encode(
+                    [query], normalize_embeddings=True, show_progress_bar=False
+                )[0]
+
+        has_dense = q_dense is not None and self.dense_embeddings is not None
         bm25_w = 0.40 if has_dense else 0.58
         tfidf_w = 0.25 if has_dense else 0.42
         combined = bm25 * bm25_w
@@ -544,11 +628,8 @@ class ElifeRagEngine:
             tfidf_scores = cosine_similarity(q_vec, self.tfidf_matrix).flatten()
             combined += tfidf_scores * tfidf_w
 
-        if has_dense and self.embed_model is not None:
-            q_emb = self.embed_model.encode(
-                [query], normalize_embeddings=True, show_progress_bar=False
-            )
-            dense_scores = (self.dense_embeddings @ q_emb.T).flatten()
+        if has_dense and q_dense is not None and self.dense_embeddings is not None:
+            dense_scores = (self.dense_embeddings @ q_dense).flatten()
             combined += np.clip(dense_scores, 0, 1) * 0.35
 
         slugs, shop_concerns = self._detect_problem_slugs(query)

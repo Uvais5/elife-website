@@ -5,6 +5,29 @@ import {
   faqItems,
   shopProductCatalog,
 } from "@/data/elifeData";
+import cfEmbedData from "@/data/elifeEmbeddings.json";
+
+interface EmbeddedDocRef {
+  id: string;
+  type: string;
+  categorySlug: string;
+  slug: string;
+  title: string;
+  route: string;
+}
+
+interface CfEmbedPayload {
+  model: string;
+  dim: number;
+  count: number;
+  docs: EmbeddedDocRef[];
+  vectors: number[][];
+}
+
+const PRECOMPUTED_CF_EMBED = cfEmbedData as CfEmbedPayload;
+
+const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const responseCache = new Map<string, { expiresAt: number; payload: unknown }>();
 
 interface HistoryTurn {
   role: "user" | "assistant";
@@ -200,17 +223,186 @@ function scoreTextOverlap(queryLower: string, corpusLower: string): number {
   return score / tokens.length;
 }
 
+async function encodeCloudflareQuery(query: string): Promise<number[] | null> {
+  const accountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
+  const apiToken = (
+    process.env.CLOUDFLARE_API_TOKEN ||
+    process.env.Worker_api_token ||
+    ""
+  ).trim();
+  const model = process.env.ELIFE_CF_EMBED_MODEL?.trim() || "@cf/baai/bge-m3";
+
+  if (
+    !accountId ||
+    !apiToken ||
+    !PRECOMPUTED_CF_EMBED?.vectors?.length ||
+    PRECOMPUTED_CF_EMBED.dim <= 0
+  ) {
+    return null;
+  }
+
+  try {
+    const resp = await fetch(
+      `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/${model}`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ text: [query] }),
+        signal: AbortSignal.timeout(3500),
+      }
+    );
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    const vec = data?.result?.data?.[0] as number[] | undefined;
+    if (!Array.isArray(vec) || vec.length !== PRECOMPUTED_CF_EMBED.dim) {
+      return null;
+    }
+    let normSq = 0;
+    for (let i = 0; i < vec.length; i++) normSq += vec[i] * vec[i];
+    const norm = Math.sqrt(normSq) || 1;
+    return vec.map((v) => v / norm);
+  } catch {
+    return null;
+  }
+}
+
+function computeCfDenseScores(queryVec: number[]): {
+  categoryScores: Map<string, number>;
+  shopScores: Map<string, number>;
+  treatmentScores: Map<string, number>;
+} {
+  const categoryScores = new Map<string, number>();
+  const shopScores = new Map<string, number>();
+  const treatmentScores = new Map<string, number>();
+
+  const { docs, vectors } = PRECOMPUTED_CF_EMBED;
+  for (let i = 0; i < vectors.length && i < docs.length; i++) {
+    const vec = vectors[i];
+    let dot = 0;
+    for (let j = 0; j < queryVec.length && j < vec.length; j++) {
+      dot += queryVec[j] * vec[j];
+    }
+    const sim = Math.max(0, Math.min(1, dot));
+    const doc = docs[i];
+    if (doc.type === "medical_category" && doc.categorySlug) {
+      categoryScores.set(
+        doc.categorySlug,
+        Math.max(categoryScores.get(doc.categorySlug) || 0, sim)
+      );
+    } else if (doc.type === "medical_treatment" && doc.categorySlug) {
+      const k = `${doc.categorySlug}::${doc.title}`;
+      treatmentScores.set(k, Math.max(treatmentScores.get(k) || 0, sim));
+      categoryScores.set(
+        doc.categorySlug,
+        Math.max(categoryScores.get(doc.categorySlug) || 0, sim * 0.92)
+      );
+    } else if (doc.type === "shop_product" && doc.slug) {
+      shopScores.set(doc.slug, Math.max(shopScores.get(doc.slug) || 0, sim));
+    }
+  }
+
+  return { categoryScores, shopScores, treatmentScores };
+}
+
+async function runDirectGroqVlm(
+  query: string,
+  imageBase64: string,
+  groqKey: string
+): Promise<{
+  used: boolean;
+  visual_tags: string[];
+  observed_summary: string;
+  search_keywords: string;
+} | null> {
+  const vlmModel = process.env.ELIFE_GROQ_VLM_MODEL || "qwen/qwen3.8-27b";
+  const cleanUrl = imageBase64.startsWith("data:")
+    ? imageBase64
+    : `data:image/jpeg;base64,${imageBase64}`;
+
+  try {
+    const resp = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${groqKey}`,
+      },
+      body: JSON.stringify({
+        model: vlmModel,
+        temperature: 0.1,
+        max_tokens: 220,
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: `You are a visual attribute extractor for eLife Clinic (Japan). DO NOT diagnose any disease. Extract neutral visual concern tags/keywords matching eLife services (weight-loss, medical-skincare, mens-hair-loss, womens-hair-loss, anti-aging, Doctor's Cosmetics). Return STRICT JSON: {"visual_tags":["..."],"observed_summary":"1 short sentence","search_keywords":"keywords"}. User note: ${query}`,
+              },
+              { type: "image_url", image_url: { url: cleanUrl } },
+            ],
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    const content = String(data?.choices?.[0]?.message?.content || "");
+    const jsonMatch = content.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) return null;
+    const parsed = JSON.parse(jsonMatch[0]);
+    return {
+      used: true,
+      visual_tags: Array.isArray(parsed.visual_tags)
+        ? parsed.visual_tags.slice(0, 5)
+        : [],
+      observed_summary: String(parsed.observed_summary || ""),
+      search_keywords: String(parsed.search_keywords || ""),
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function runLocalGroundedFallback(body: RecommendRequestBody) {
   const rawQuery = (body.query || "").trim();
+  const groqKey = process.env.GROQ_API_KEY?.trim() || "";
   const recentUserHist = (body.history || [])
     .slice(-4)
     .filter((h) => h.role === "user")
     .map((h) => h.content)
     .join(" ");
-  const effectiveQuery =
+  let effectiveQuery =
     rawQuery.split(/\s+/).length <= 8 && recentUserHist
       ? `${recentUserHist} ${rawQuery}`.trim()
       : rawQuery;
+
+  let visualTriage: {
+    used: boolean;
+    visual_tags?: string[];
+    observed_summary?: string;
+    note?: string;
+  } | null = null;
+
+  if (body.image_base64 && groqKey) {
+    const vlm = await runDirectGroqVlm(rawQuery, body.image_base64, groqKey);
+    if (vlm) {
+      visualTriage = vlm;
+      effectiveQuery = `${effectiveQuery} ${vlm.visual_tags.join(" ")} ${vlm.search_keywords}`.trim();
+    }
+  }
+  if (body.image_base64 && !visualTriage) {
+    visualTriage = {
+      used: false,
+      note: "Configure GROQ_API_KEY in Vercel/server .env to enable VLM photo triage.",
+    };
+  }
+
+  const cfQueryVec = await encodeCloudflareQuery(effectiveQuery);
+  const cfScores = cfQueryVec ? computeCfDenseScores(cfQueryVec) : null;
   const qLower = effectiveQuery.toLowerCase();
 
   const matchedSlugsMap = new Map<string, number>();
@@ -257,9 +449,10 @@ async function runLocalGroundedFallback(body: RecommendRequestBody) {
           .map((t) => `${t.title} ${t.group} ${t.preTitle}`)
           .join(" ")}`.toLowerCase()
       );
+      const denseBoost = (cfScores?.categoryScores.get(spec.slug) || 0) * 0.45;
       return {
         spec,
-        score: (slugMatch ? 0.5 + slugMatch.hits * 0.15 : 0) + textScore,
+        score: (slugMatch ? 0.5 + slugMatch.hits * 0.15 : 0) + textScore + denseBoost,
       };
     })
     .filter((x) => x.score > 0.14)
@@ -277,30 +470,40 @@ async function runLocalGroundedFallback(body: RecommendRequestBody) {
   }));
 
   const targetSlugs = new Set(matchedSolutions.map((s) => s.slug));
-  const medicalProducts = elifeSpecialties
-    .filter((s) => targetSlugs.size === 0 || targetSlugs.has(s.slug))
-    .flatMap((s) =>
-      s.treatments.map((t) => ({
-        title: t.title,
-        preTitle: t.preTitle,
-        group: t.group,
-        price: t.price,
-        tag: t.tag || "",
-        categorySlug: s.slug,
-        categoryName: s.name,
-        route: `/treatments/${s.slug}`,
-        officialUrl: t.url,
-        img: t.img,
-        requiresConsultation: !t.url.includes("shop.elife.clinic"),
-        score: scoreTextOverlap(
-          qLower,
-          `${t.title} ${t.group} ${t.preTitle} ${s.name}`.toLowerCase()
-        ) + (targetSlugs.has(s.slug) ? 0.45 : 0),
-      }))
-    )
-    .filter((item) => item.score > 0.18)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 6);
+  const explicitShopOnly =
+    qLower.includes("without prescription") ||
+    qLower.includes("non-prescription") ||
+    qLower.includes("non prescription");
+
+  const medicalProducts = explicitShopOnly
+    ? []
+    : elifeSpecialties
+        .filter((s) => targetSlugs.size === 0 || targetSlugs.has(s.slug))
+        .flatMap((s) =>
+          s.treatments.map((t) => ({
+            title: t.title,
+            preTitle: t.preTitle,
+            group: t.group,
+            price: t.price,
+            tag: t.tag || "",
+            categorySlug: s.slug,
+            categoryName: s.name,
+            route: `/treatments/${s.slug}`,
+            officialUrl: t.url,
+            img: t.img,
+            requiresConsultation: !t.url.includes("shop.elife.clinic"),
+            score:
+              scoreTextOverlap(
+                qLower,
+                `${t.title} ${t.group} ${t.preTitle} ${s.name}`.toLowerCase()
+              ) +
+              (targetSlugs.has(s.slug) ? 0.45 : 0) +
+              (cfScores?.treatmentScores.get(`${s.slug}::${t.title}`) || 0) * 0.4,
+          }))
+        )
+        .filter((item) => item.score > 0.18)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 6);
 
   const SHOP_INTENT_KEYWORDS = [
     "shop",
@@ -352,6 +555,7 @@ async function runLocalGroundedFallback(body: RecommendRequestBody) {
             qLower,
             `${p.name} ${p.brand} ${p.categoryType} ${p.concerns.join(" ")} ${p.headline} ${p.description}`.toLowerCase()
           );
+          const denseShop = (cfScores?.shopScores.get(p.slug) || 0) * 0.4;
           return {
             name: p.name,
             slug: p.slug,
@@ -363,7 +567,7 @@ async function runLocalGroundedFallback(body: RecommendRequestBody) {
             route: `/products/${p.slug}`,
             collectionUrl: p.collectionUrl,
             img: p.img,
-            score: Number((concernBoost + overlap).toFixed(4)),
+            score: Number((concernBoost + overlap + denseShop).toFixed(4)),
           };
         })
         .filter((p) =>
@@ -377,11 +581,15 @@ async function runLocalGroundedFallback(body: RecommendRequestBody) {
   let generatorMode = "nextjs-grounded-fallback";
 
   // Optional Groq direct call from Next.js server if configured & RAG microservice is offline
-  const groqKey = process.env.GROQ_API_KEY?.trim();
   const groqModel = process.env.ELIFE_GROQ_MODEL || "qwen/qwen3.8-27b";
   if (groqKey) {
     try {
       const ctxLines = [
+        ...(visualTriage?.used
+          ? [
+              `- Visual Triage (NON-DIAGNOSTIC): ${visualTriage.observed_summary || ""} | Tags: ${(visualTriage.visual_tags || []).join(", ")}`,
+            ]
+          : []),
         ...matchedSolutions.map(
           (s) => `- Solution: ${s.name} (${s.route}) | ${s.priceNote}`
         ),
@@ -483,14 +691,11 @@ async function runLocalGroundedFallback(body: RecommendRequestBody) {
       matchedSolutions.length > 0 || medicalProducts.length > 0,
     booking_service:
       matchedSolutions[0]?.name || "Free Online Consultation",
-    retrieval_mode: "nextjs-local-grounded",
+    retrieval_mode: cfScores
+      ? `nextjs-hybrid-cf(${PRECOMPUTED_CF_EMBED.model})`
+      : "nextjs-local-grounded",
     generator_mode: generatorMode,
-    visual_triage: body.image_base64
-      ? {
-          used: false,
-          note: "Start the Python RAG microservice (elife-rag) with GROQ_API_KEY to enable VLM photo triage.",
-        }
-      : null,
+    visual_triage: visualTriage,
     cache_hit: false,
     sources: matchedSolutions.map((s) => ({
       id: `local-${s.slug}`,
@@ -515,6 +720,22 @@ export async function POST(req: Request) {
 
     const effectiveQuery =
       query || "Analyze this photo and recommend suitable eLife options";
+    const hasHistory = Array.isArray(body.history) && body.history.length > 0;
+    const cacheKey =
+      !body.image_base64 && !hasHistory
+        ? `${effectiveQuery.toLowerCase()}::${body.top_k || 8}`
+        : null;
+
+    if (cacheKey) {
+      const hit = responseCache.get(cacheKey);
+      if (hit && hit.expiresAt > Date.now()) {
+        return NextResponse.json({
+          ...(hit.payload as Record<string, unknown>),
+          cache_hit: true,
+        });
+      }
+    }
+
     const ragBaseUrl = process.env.ELIFE_RAG_API_URL?.trim().replace(/\/+$/, "");
 
     if (ragBaseUrl) {
@@ -534,6 +755,12 @@ export async function POST(req: Request) {
 
         if (upstream.ok) {
           const data = await upstream.json();
+          if (cacheKey) {
+            responseCache.set(cacheKey, {
+              expiresAt: Date.now() + CACHE_TTL_MS,
+              payload: data,
+            });
+          }
           return NextResponse.json(data);
         }
       } catch {
@@ -545,6 +772,12 @@ export async function POST(req: Request) {
       ...body,
       query: effectiveQuery,
     });
+    if (cacheKey) {
+      responseCache.set(cacheKey, {
+        expiresAt: Date.now() + CACHE_TTL_MS,
+        payload: fallback,
+      });
+    }
     return NextResponse.json(fallback);
   } catch (err) {
     return NextResponse.json(
